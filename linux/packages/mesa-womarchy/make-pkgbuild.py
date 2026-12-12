@@ -31,13 +31,13 @@ s = re.sub(r"^pkgrel=(\d+)$", lambda m: f"pkgrel={m.group(1)}.{rel}", s, count=1
 opts = {
     "gallium-drivers": "d3d12,llvmpipe,softpipe,zink",
     "vulkan-drivers": "swrast,microsoft-experimental",
-    "vulkan-layers": "device-select,overlay,screenshot,anti-lag",
+    "vulkan-layers": "device-select,overlay,screenshot,vram-report-limit",
     "gallium-rusticl": "false",
     "html-docs": "disabled",
     "intel-rt": "disabled",
     "valgrind": "disabled",
 }
-drop = ["amdgpu-virtio", "freedreno-kmds", "gallium-rusticl-enable-drivers", "intel-virtio-experimental"]
+drop = ["amdgpu-virtio", "freedreno-kmds", "gallium-rusticl-enable-drivers", "intel-virtio-experimental", "panfrost-virtio"]
 for k, v in opts.items():
     s, n = re.subn(rf"(-D {re.escape(k)}=)\S+", rf"\g<1>{v}", s)
     assert n == 1, k

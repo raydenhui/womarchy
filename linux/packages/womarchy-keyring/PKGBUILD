@@ -4,7 +4,7 @@
 # trust level; lsigned on populate) and womarchy-revoked. The private key lives only
 # in the CI signing environment.
 pkgname=womarchy-keyring
-pkgver=20261001
+pkgver=20261213
 pkgrel=1
 pkgdesc='womarchy package repository PGP keyring'
 arch=(any)
