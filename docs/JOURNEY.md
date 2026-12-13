@@ -89,7 +89,7 @@ Then we sampled Hyprland's main thread with gdb every 100 ms (`lab/sample-stacks
 
 **Root cause:** in Mesa's d3d12 driver, the slab allocator holds a mutex while creating a buffer. Buffer creation "helpfully" reclaimed old buffers. Freeing one of them took the same non-recursive mutex: the thread waited for itself.
 
-**Fix:** reclaim outside the lock ([patches/mesa/0001](../patches/mesa/0001-d3d12-reclaim-outside-pb-manager-locks.patch)). The bug still exists in Mesa's main branch; the fix is prepared for submission.
+**Fix:** reclaim outside the lock (`patches/mesa/0001`, later upstreamed in Mesa 26.3.1).
 
 **Lesson:** a hang with a clean single-thread backtrace is usually lock re-entry. Look for the same lock twice in one stack.
 

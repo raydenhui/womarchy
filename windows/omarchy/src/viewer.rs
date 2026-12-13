@@ -783,7 +783,7 @@ fn supports_allow_tearing(factory: &IDXGIFactory2) -> bool {
     let Ok(f5) = factory.cast::<IDXGIFactory5>() else { return false };
     let mut supported = FALSE;
     unsafe {
-        if f5.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &mut supported as *mut _ as *mut _, std::mem::size_of::<BOOL>() as u32)
+        if f5.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &mut supported as *mut _ as *mut _, std::mem::size_of_val(&supported) as u32)
             .is_ok()
         {
             supported.as_bool()
