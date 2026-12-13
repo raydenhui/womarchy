@@ -4,9 +4,9 @@
 # re-run from the pre-refresh-pacman and post-update hooks.
 #  - IgnorePkg: WSL boots Microsoft's kernel; never pull a kernel/DKMS/firmware
 #    in on -Syu. (Not linux-* as a whole: linux-api-headers is a glibc dep.)
-#  - [womarchy] before [core], so its hyprland/aquamarine/mesa builds win over
-#    Arch's: the hosted repo first (updates), the image's local copy as the
-#    offline fallback. Fails (non-zero, message) rather than leave it out.
+#  - [womarchy] first (before any other repository), so its hyprland/aquamarine/mesa
+#    builds win over Arch's and Omarchy's: the hosted repo first (updates), the image's
+#    local copy as the offline fallback. Fails (non-zero, message) rather than leave it out.
 #  - Signatures: `SigLevel = PackageOptional DatabaseRequired` (CI signs the db
 #    and every package with the womarchy key), written only after checking that
 #    every key in womarchy-keyring's womarchy-trusted is in pacman's keyring and
@@ -25,7 +25,7 @@ OLD_REPO_DIR=/var/cache/womarchy-repo   # images built before 2026-10: moved out
 if [[ -z ${WOMARCHY_REPO_URL:-} && -f /etc/womarchy/config ]]; then
   WOMARCHY_REPO_URL=$(sed -n 's/^WOMARCHY_REPO_URL=//p' /etc/womarchy/config | tail -n1)
 fi
-HOSTED=${WOMARCHY_REPO_URL:-https://github.com/sytelus/womarchy/releases/download/packages}
+HOSTED=${WOMARCHY_REPO_URL:-https://github.com/raydenhui/womarchy/releases/download/packages}
 [[ $HOSTED =~ ^(https://[A-Za-z0-9.-]+|file://)/[A-Za-z0-9._~/%+-]*$ ]] || { echo "womarchy (wsl/pacman.sh): invalid WOMARCHY_REPO_URL '$HOSTED'" >&2; exit 1; }
 IGNORE='IgnorePkg = linux linux-lts linux-zen linux-hardened linux-headers linux-omarchy linux-omarchy-headers linux-t2* linux-ptl* linux-firmware linux-firmware-* *-dkms'
 
@@ -89,7 +89,7 @@ WARN
   fi
 fi
 
-# --- [womarchy] block, rebuilt before [core] ---------------------------------------------
+# --- [womarchy] block, rebuilt as the first repository ------------------------------------
 tmp=$(mktemp "$CONF.womarchy.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 awk -v hosted="$HOSTED" -v local_dir="$REPO_DIR" -v siglevel="$siglevel" '
@@ -97,8 +97,8 @@ awk -v hosted="$HOSTED" -v local_dir="$REPO_DIR" -v siglevel="$siglevel" '
   /^\[womarchy\][[:space:]]*$/ { skip = 1; next }   # previous block, up to the next section
   /^\[/ { skip = 0 }
   skip { next }
-  !placed && /^\[core\][[:space:]]*$/ {
-    print "# womarchy repo (managed by womarchy-compat): must stay before [core] so its packages win"
+  !placed && /^\[[A-Za-z0-9_-]+\][[:space:]]*$/ && !/^\[options\][[:space:]]*$/ {
+    print "# womarchy repo (managed by womarchy-compat): must stay first so its packages win"
     print "[womarchy]"
     print "SigLevel = " siglevel
     print "Server = " hosted
@@ -108,7 +108,7 @@ awk -v hosted="$HOSTED" -v local_dir="$REPO_DIR" -v siglevel="$siglevel" '
   }
   { print }
   END { exit !placed }
-' "$CONF" >"$tmp" || fail "no [core] section in $CONF: cannot place [womarchy] before it"
+' "$CONF" >"$tmp" || fail "no repository section in $CONF: cannot place [womarchy] first"
 
 first=$(grep -v '^\[options\]' "$tmp" | grep -m1 -E '^\[[A-Za-z0-9_-]+\]' || true)
 [[ $first == "[womarchy]" ]] || fail "[womarchy] would not be the first repository (first is '$first')"

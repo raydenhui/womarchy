@@ -38,7 +38,7 @@ mask=(
   systemd-resolved.service
   systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service
   iwd.service wpa_supplicant.service
-  sddm.service plymouth-start.service plymouth-quit.service plymouth-quit-wait.service
+  sddm.service greetd.service plymouth-start.service plymouth-quit.service plymouth-quit-wait.service
   cups.service cups.socket cups.path cups-browsed.service
   avahi-daemon.service avahi-daemon.socket
   power-profiles-daemon.service bluetooth.service

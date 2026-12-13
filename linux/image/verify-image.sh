@@ -79,6 +79,18 @@ if (( EUID == 0 )); then
   check "docker.socket enabled" systemctl is-enabled docker.socket
   jq -e 'has("dns") | not' /etc/docker/daemon.json >/dev/null 2>&1 && pass "docker daemon.json has no dns key" || fail "docker daemon.json dns"
   check "binfmt drop-in" test -f /etc/systemd/system/systemd-binfmt.service.d/10-womarchy-wsl.conf
+  # other distros' disks and loop devices (Docker Desktop's ISOs) are hidden from udisks,
+  # so Omarchy's udiskie never prompts to automount them
+  check "udev rule hiding WSL disks from udisks" test -f /usr/lib/udev/rules.d/90-womarchy-wsl-disks.rules
+  shown=()
+  for d in /sys/class/block/loop* /sys/class/block/sd?; do
+    [[ -e $d ]] || continue
+    props=$(udevadm info -q property -n "/dev/${d##*/}" 2>/dev/null)
+    [[ ${d##*/} == loop* ]] || grep -qx ID_VENDOR=Msft <<<"$props" || continue
+    grep -qx UDISKS_IGNORE=1 <<<"$props" || shown+=("${d##*/}")
+  done
+  ((${#shown[@]} == 0)) && pass "WSL loop devices and virtual disks hidden from udisks" ||
+    fail "visible to udisks (udiskie would prompt to mount them): ${shown[*]}"
   if pacman -Qq womarchy-session &>/dev/null; then
     mountpoint -q /mnt/wslgshm && pass "mnt-wslgshm.mount mounted" || fail "mnt-wslgshm.mount: $(systemctl is-active mnt-wslgshm.mount)"
   else
@@ -162,6 +174,14 @@ else
   renderer=$(bash -lc 'eglinfo -B -p surfaceless 2>&1' | grep -m1 'OpenGL core profile renderer' | sed 's/.*renderer: //')
   [[ $renderer == D3D12* ]] && pass "eglinfo surfaceless (login env GALLIUM_DRIVER=$gd): $renderer" ||
     fail "eglinfo surfaceless renderer: ${renderer:-none} (GALLIUM_DRIVER=$gd)"
+  # the configured adapter is the one rendering, in login shells and in the user manager
+  want=$(sed -n 's/^WOMARCHY_GPU_ADAPTER=//p' /etc/womarchy/config 2>/dev/null | tail -n1)
+  if [[ -n $want && -e /dev/dxg ]]; then
+    [[ ${renderer,,} == *"${want,,}"* ]] && pass "d3d12 adapter is WOMARCHY_GPU_ADAPTER=$want" ||
+      fail "d3d12 adapter: $renderer, not WOMARCHY_GPU_ADAPTER=$want"
+    grep -qx "MESA_D3D12_DEFAULT_ADAPTER_NAME=$want" <<<"$ume" && pass "user manager env: MESA_D3D12_DEFAULT_ADAPTER_NAME=$want" ||
+      fail "user manager env lacks MESA_D3D12_DEFAULT_ADAPTER_NAME=$want"
+  fi
 
   # Audio: straight to WSLg, and through PipeWire's tunnel.
   srv=$(PULSE_SERVER=unix:/mnt/wslg/PulseServer pactl info 2>/dev/null | sed -n 's/^Server Name: //p')

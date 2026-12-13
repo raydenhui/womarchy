@@ -346,8 +346,10 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
     if code == HC_ACTION as i32 && LIVE.load(Ordering::SeqCst) && is_ours(GetForegroundWindow()) {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-        // AltGr on some layouts fires a synthetic LCtrl with scancode 0x21D; leave it to Windows
-        if kb.scanCode != 0x21D {
+        // Windows' synthetic modifiers carry bit 0x200 in the scancode: the LCtrl AltGr fires on some
+        // layouts (0x21D) and the fake Shifts around navigation keys with Num Lock on (0x22A/0x236,
+        // which would otherwise read as right Shift). Leave them to Windows.
+        if kb.scanCode & 0x200 == 0 {
             let extended = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
 
             // Escape hatch that never reaches Linux: Ctrl+Alt+End minimises the desktop.
@@ -769,8 +771,26 @@ struct Gfx {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     factory: IDXGIFactory2,
+    allow_tearing: bool,
     swapchain: Option<(isize, u32, u32, IDXGISwapChain1)>, // (hwnd, width, height, swapchain)
     content: Option<(u32, u32, ID3D11Texture2D)>,
+}
+
+fn supports_allow_tearing(factory: &IDXGIFactory2) -> bool {
+    if std::env::var("OMARCHY_VSYNC").as_deref() == Ok("1") {
+        return false;
+    }
+    let Ok(f5) = factory.cast::<IDXGIFactory5>() else { return false };
+    let mut supported = FALSE;
+    unsafe {
+        if f5.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &mut supported as *mut _ as *mut _, std::mem::size_of::<BOOL>() as u32)
+            .is_ok()
+        {
+            supported.as_bool()
+        } else {
+            false
+        }
+    }
 }
 
 fn create_gfx() -> windows::core::Result<Gfx> {
@@ -794,16 +814,18 @@ fn create_gfx() -> windows::core::Result<Gfx> {
         // present one frame ahead at most: the compositor renders the next frame only after our ack
         let _ = dxgi.SetMaximumFrameLatency(1);
         let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-        Ok(Gfx { device, context, factory, swapchain: None, content: None })
+        let allow_tearing = supports_allow_tearing(&factory);
+        Ok(Gfx { device, context, factory, allow_tearing, swapchain: None, content: None })
     }
 }
 
 /// Swapchain for the output's current window (new window: new swapchain; new size: resize).
 fn ensure_swapchain(g: &mut Gfx, s: &Surface) -> windows::core::Result<IDXGISwapChain1> {
+    let sc_flags = if g.allow_tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
     if let Some((h, w, ht, sc)) = &g.swapchain {
         if *h == s.hwnd {
             if (*w, *ht) != (s.width, s.height) {
-                unsafe { sc.ResizeBuffers(2, s.width, s.height, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))? };
+                unsafe { sc.ResizeBuffers(2, s.width, s.height, DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags)? };
                 g.swapchain = Some((s.hwnd, s.width, s.height, sc.clone()));
             }
             return Ok(g.swapchain.as_ref().unwrap().3.clone());
@@ -819,6 +841,7 @@ fn ensure_swapchain(g: &mut Gfx, s: &Surface) -> windows::core::Result<IDXGISwap
         BufferCount: 2,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: sc_flags.0 as u32,
         ..Default::default()
     };
     let sc = unsafe { g.factory.CreateSwapChainForHwnd(&g.device, hwnd(s.hwnd), &desc, None, None)? };
@@ -990,7 +1013,11 @@ fn present_frame(
             }
             // A minimised window isn't shown: don't wait for its vblank (the compositor throttles it).
             let shown = !IsIconic(hwnd(surface.hwnd)).as_bool();
-            swapchain.Present(if shown { 1 } else { 0 }, DXGI_PRESENT(0)).ok()?;
+            if shown && g.allow_tearing {
+                swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING).ok()?;
+            } else {
+                swapchain.Present(if shown { 1 } else { 0 }, DXGI_PRESENT(0)).ok()?;
+            }
         }
         STAT_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
