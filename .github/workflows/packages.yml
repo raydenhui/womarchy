@@ -4,8 +4,8 @@
 # On demand only (Actions tab → packages → Run workflow), e.g. when snapshot-watch.yml opens a
 # "rebuild-needed" issue. Free on GitHub's runners for this public repository.
 #
-#   build    compiles the requested packages in an Arch container that uses the same snapshot as
-#            installed systems (stable-mirror.omarchy.org), with no access to any secret.
+#   build    compiles the requested packages in an Arch container that uses the same mirror as
+#            installed systems (default: edge at mirror.omarchy.org), with no access to any secret.
 #   publish  waits for a maintainer's approval (environment "womarchy-repo"), then signs the new
 #            packages, the repository database and any older package still unsigned, and uploads
 #            them. It is the only job that can read the signing key.
@@ -20,6 +20,10 @@ on:
           womarchy-compat womarchy-keyring). Leave empty to only (re)sign and publish the repository.
         required: false
         default: ''
+      mirror:
+        description: 'Arch mirror URL (mirror.omarchy.org for edge, stable-mirror.omarchy.org for stable)'
+        required: false
+        default: 'https://mirror.omarchy.org/$repo/os/$arch'
 
 permissions:
   contents: read
@@ -29,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SNAPSHOT_MIRROR: https://stable-mirror.omarchy.org/$repo/os/$arch
+  SNAPSHOT_MIRROR: ${{ inputs.mirror || 'https://mirror.omarchy.org/$repo/os/$arch' }}
   SIGNING_KEY_FPR: 72170D9ED1FA0D94CA9C89C853DCA756DD054F3F
   RELEASE: packages
 
