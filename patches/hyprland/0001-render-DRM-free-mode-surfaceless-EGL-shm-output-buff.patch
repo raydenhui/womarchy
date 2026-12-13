@@ -185,15 +185,16 @@ diff --git a/src/render/gl/GLRenderbuffer.cpp b/src/render/gl/GLRenderbuffer.cpp
 index efd0e73..d26638f 100644
 --- a/src/render/gl/GLRenderbuffer.cpp
 +++ b/src/render/gl/GLRenderbuffer.cpp
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,8 @@
  #include <hyprutils/signal/Signal.hpp>
  
  #include <dlfcn.h>
++#include <drm_fourcc.h>
 +#include <hyprgraphics/egl/Egl.hpp>
  
  using namespace Render::GL;
  
-@@ -34,6 +35,11 @@ CGLRenderbuffer::CGLRenderbuffer(SP<Aquamarine::IBuffer> buffer, uint32_t format
+@@ -34,6 +36,11 @@ CGLRenderbuffer::CGLRenderbuffer(SP<Aquamarine::IBuffer> buffer, uint32_t format
      CFramebufferBindingGuard bindings{g_pHyprOpenGL};
      auto                     dma = buffer->dmabuf();
  
@@ -205,7 +206,7 @@ index efd0e73..d26638f 100644
      m_image = g_pHyprOpenGL->createEGLImage(dma);
      if (m_image == EGL_NO_IMAGE_KHR) {
          LOG(Log::ERR, "rb: createEGLImage failed");
-@@ -71,3 +77,88 @@ void CGLRenderbuffer::bind() {
+@@ -71,3 +78,116 @@ void CGLRenderbuffer::bind() {
  void CGLRenderbuffer::unbind() {
      GLFB(m_framebuffer)->unbind();
  }
@@ -220,6 +221,20 @@ index efd0e73..d26638f 100644
 +    if (!m_framebuffer->alloc(shm.size.x, shm.size.y, shm.format)) {
 +        LOG(Log::ERR, "rb: failed to allocate a framebuffer for a shm buffer");
 +        return;
++    }
++
++    if (shm.format == DRM_FORMAT_XRGB8888 || shm.format == DRM_FORMAT_ARGB8888) {
++        if (auto tex = m_framebuffer->getTexture(); tex && tex->m_texID) {
++            g_pHyprOpenGL->makeEGLCurrent();
++            glBindTexture(GL_TEXTURE_2D, tex->m_texID);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, shm.size.x, shm.size.y, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, nullptr);
++            g_pHyprOpenGL->bindFramebuffer(GL_FRAMEBUFFER, GLFB(m_framebuffer)->getFBID());
++            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++                LOG(Log::WARN, "rb: BGRA shm framebuffer incomplete, falling back to RGBA8");
++                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, shm.size.x, shm.size.y, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            }
++            glBindTexture(GL_TEXTURE_2D, 0);
++        }
 +    }
 +
 +    m_listeners.destroyBuffer = buffer->events.destroy.listen([this] { g_pHyprRenderer->onRenderbufferDestroy(this); });
@@ -256,9 +271,23 @@ index efd0e73..d26638f 100644
 +        return;
 +    }
 +
-+    // every glReadPixels is a GPU sync point with a fixed cost; don't pay it per tiny rect
-+    if (region.getRects().size() > 4)
++    // every glReadPixels is a GPU sync point with a fixed cost (~0.55 ms on /dev/dxg); merge
++    // multiple rects into their bounding box whenever doing so is cheaper than extra syncs
++    const size_t NRECTS = region.getRects().size();
++    if (NRECTS > 3) {
 +        region = CRegion{region.getExtents()};
++    } else if (NRECTS > 1) {
++        uint64_t sumArea = 0;
++        region.forEachRect([&](const auto& rect) {
++            if (rect.x2 > rect.x1 && rect.y2 > rect.y1)
++                sumArea += sc<uint64_t>(rect.x2 - rect.x1) * sc<uint64_t>(rect.y2 - rect.y1);
++        });
++        const auto         EXT           = region.getExtents();
++        const uint64_t     extArea       = sc<uint64_t>(EXT.w) * sc<uint64_t>(EXT.h);
++        constexpr uint64_t SYNC_EQUIV_PX = 900000; // ~0.55 ms /dev/dxg sync overhead
++        if (extArea <= sumArea + sc<uint64_t>(NRECTS - 1) * SYNC_EQUIV_PX)
++            region = CRegion{EXT};
++    }
 +
 +    // same format selection as CGLFramebuffer::readPixels
 +    static auto stripSwizzleAlpha = [](std::array<GLint, 4> arr) {

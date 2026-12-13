@@ -15,7 +15,7 @@ use crate::net::Conn;
 use crate::wdp::{self, Reader};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -48,11 +48,16 @@ fn hwnd(h: isize) -> HWND {
     HWND(h as *mut _)
 }
 
+enum InputMsg {
+    PointerAbs { time_ms: u32, output_id: u32, x: f64, y: f64 },
+    Raw(Vec<u8>),
+}
+
 static SURFACES: Mutex<Vec<Surface>> = Mutex::new(Vec::new());
 /// Input goes to the session only while this is set (authenticated, compositor alive); otherwise keys
 /// are left to Windows, so a starting or dead desktop never swallows them.
 static LIVE: AtomicBool = AtomicBool::new(false);
-static INPUT: Mutex<Option<mpsc::Sender<Vec<u8>>>> = Mutex::new(None);
+static INPUT: Mutex<Option<mpsc::Sender<InputMsg>>> = Mutex::new(None);
 static PRESSED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new()); // evdev keys held down
 static BUTTONS: AtomicU32 = AtomicU32::new(0); // mouse buttons held down (bit per button)
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
@@ -90,13 +95,52 @@ pub fn on_display_change(f: Box<dyn Fn() + Send + Sync>) {
     let _ = ON_DISPLAY_CHANGE.set(f);
 }
 
+/// Coalesce consecutive queued pointer moves into the latest coordinates while preserving ordering
+/// relative to keys, buttons, and wheel events.
+fn coalesce_input<F>(first: InputMsg, mut try_next: F) -> (Vec<u8>, Option<InputMsg>)
+where
+    F: FnMut() -> Option<InputMsg>,
+{
+    match first {
+        InputMsg::PointerAbs { mut time_ms, mut output_id, mut x, mut y } => {
+            let mut deferred = None;
+            while let Some(next) = try_next() {
+                match next {
+                    InputMsg::PointerAbs { time_ms: nt, output_id: no, x: nx, y: ny } => {
+                        time_ms = nt;
+                        output_id = no;
+                        x = nx;
+                        y = ny;
+                    }
+                    other => {
+                        deferred = Some(other);
+                        break;
+                    }
+                }
+            }
+            (wdp::pointer_abs_frame(time_ms, output_id, x, y), deferred)
+        }
+        InputMsg::Raw(bytes) => (bytes, None),
+    }
+}
+
 /// Route input to the session from now on (after the compositor proved itself).
 pub fn start_input(conn: Conn) {
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::channel::<InputMsg>();
     *INPUT.lock().unwrap() = Some(tx);
     thread::spawn(move || {
-        for msg in rx {
-            if conn.send_msg(&msg).is_err() {
+        let mut pending: Option<InputMsg> = None;
+        loop {
+            let msg = match pending.take() {
+                Some(m) => m,
+                None => match rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => break,
+                },
+            };
+            let (bytes, deferred) = coalesce_input(msg, || rx.try_recv().ok());
+            pending = deferred;
+            if conn.send_msg(&bytes).is_err() {
                 break;
             }
         }
@@ -113,7 +157,13 @@ fn stop_input() {
 /// Queue a message for the compositor (dropped when no session is live).
 pub fn send(msg: Vec<u8>) {
     if let Some(tx) = INPUT.lock().unwrap().as_ref() {
-        let _ = tx.send(msg);
+        let _ = tx.send(InputMsg::Raw(msg));
+    }
+}
+
+fn send_pointer_abs(time_ms: u32, output_id: u32, x: f64, y: f64) {
+    if let Some(tx) = INPUT.lock().unwrap().as_ref() {
+        let _ = tx.send(InputMsg::PointerAbs { time_ms, output_id, x, y });
     }
 }
 
@@ -390,9 +440,17 @@ fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
 }
 
 /// While a button is held the window that got the click receives all moves (capture), even over
-/// another monitor: send them for the output actually under the pointer.
+/// another monitor: send them for the output actually under the pointer. Uncaptured moves belong to
+/// `h`, so skip ClientToScreen / WindowFromPoint (global USER lock) on every high-rate move.
 unsafe fn pointer_moved(h: HWND, lparam: LPARAM) {
     let (x, y) = lparam_xy(lparam);
+    if BUTTONS.load(Ordering::Relaxed) == 0 {
+        let Some(surface) = surface_for(h) else { return };
+        let lx = (x as f64).clamp(0.0, surface.width.saturating_sub(1) as f64);
+        let ly = (y as f64).clamp(0.0, surface.height.saturating_sub(1) as f64);
+        send_pointer_abs(now_ms(), surface.output_id, lx, ly);
+        return;
+    }
     let mut pt = POINT { x, y };
     let _ = ClientToScreen(h, &mut pt);
     let target = WindowFromPoint(pt);
@@ -406,7 +464,7 @@ unsafe fn pointer_moved(h: HWND, lparam: LPARAM) {
     let _ = ScreenToClient(origin_window, &mut pt);
     let lx = (pt.x as f64).clamp(0.0, surface.width.saturating_sub(1) as f64);
     let ly = (pt.y as f64).clamp(0.0, surface.height.saturating_sub(1) as f64);
-    send(wdp::pointer_abs_frame(now_ms(), surface.output_id, lx, ly));
+    send_pointer_abs(now_ms(), surface.output_id, lx, ly);
 }
 
 fn button(h: HWND, btn: u32, pressed: bool) {
@@ -688,7 +746,7 @@ pub fn run_session(conn: Conn, transport: u32, vm_id: String, opts: RenderOption
         });
     }
 
-    let mut presenters: HashMap<u32, (mpsc::Sender<Job>, thread::JoinHandle<()>)> = HashMap::new();
+    let mut presenters: HashMap<u32, (mpsc::Sender<Job>, Arc<AtomicUsize>, thread::JoinHandle<()>)> = HashMap::new();
     let result = loop {
         let mut payload = buffers_rx.try_recv().unwrap_or_default();
         let ty = match conn.recv_msg(&mut payload) {
@@ -699,16 +757,21 @@ pub fn run_session(conn: Conn, transport: u32, vm_id: String, opts: RenderOption
         match ty {
             wdp::FRAME => {
                 let Some(id) = wdp::frame_output(&payload) else { continue };
-                let (tx, _) = presenters.entry(id).or_insert_with(|| {
+                let (tx, queued, _) = presenters.entry(id).or_insert_with(|| {
                     let (tx, rx) = mpsc::channel();
-                    (tx, thread::spawn(move || presenter(session, id, rx)))
+                    let queued = Arc::new(AtomicUsize::new(0));
+                    let q = Arc::clone(&queued);
+                    (tx, queued, thread::spawn(move || presenter(session, id, rx, q)))
                 });
-                let _ = tx.send(Job::Frame(payload));
+                queued.fetch_add(1, Ordering::Release);
+                if tx.send(Job::Frame(payload)).is_err() {
+                    queued.fetch_sub(1, Ordering::Release);
+                }
             }
             wdp::OUTPUT => {
                 let (id, w, h) = (r.u32().unwrap_or(0), r.u32().unwrap_or(0), r.u32().unwrap_or(0));
                 eprintln!("[omarchy] output {} is {}x{}", id, w, h);
-                if let Some((tx, _)) = presenters.get(&id) {
+                if let Some((tx, _, _)) = presenters.get(&id) {
                     let _ = tx.send(Job::Reset);
                 }
             }
@@ -743,7 +806,7 @@ pub fn run_session(conn: Conn, transport: u32, vm_id: String, opts: RenderOption
     stop_input();
     // Closing the channels ends the presenters. Wait for them only when one may still write a frame dump
     // (a debug option): a presenter stuck in the driver must never keep the viewer from exiting.
-    let handles: Vec<_> = presenters.into_values().map(|(_, h)| h).collect();
+    let handles: Vec<_> = presenters.into_values().map(|(_, _, h)| h).collect();
     if session.opts.dump_frame.is_some() {
         handles.into_iter().for_each(|h| drop(h.join()));
     }
@@ -801,7 +864,7 @@ fn create_gfx() -> windows::core::Result<Gfx> {
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -811,10 +874,10 @@ fn create_gfx() -> windows::core::Result<Gfx> {
         let device = device.ok_or_else(windows::core::Error::empty)?;
         let context = context.ok_or_else(windows::core::Error::empty)?;
         let dxgi: IDXGIDevice1 = device.cast()?;
-        // present one frame ahead at most: the compositor renders the next frame only after our ack
-        let _ = dxgi.SetMaximumFrameLatency(1);
         let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
         let allow_tearing = supports_allow_tearing(&factory);
+        // present up to 2 frames ahead when tearing so early acks overlap GPU presentation; keep 1 when vsynced
+        let _ = dxgi.SetMaximumFrameLatency(if allow_tearing { 2 } else { 1 });
         Ok(Gfx { device, context, factory, allow_tearing, swapchain: None, content: None })
     }
 }
@@ -822,10 +885,11 @@ fn create_gfx() -> windows::core::Result<Gfx> {
 /// Swapchain for the output's current window (new window: new swapchain; new size: resize).
 fn ensure_swapchain(g: &mut Gfx, s: &Surface) -> windows::core::Result<IDXGISwapChain1> {
     let sc_flags = if g.allow_tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+    let buf_count = if g.allow_tearing { 3 } else { 2 };
     if let Some((h, w, ht, sc)) = &g.swapchain {
         if *h == s.hwnd {
             if (*w, *ht) != (s.width, s.height) {
-                unsafe { sc.ResizeBuffers(2, s.width, s.height, DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags)? };
+                unsafe { sc.ResizeBuffers(buf_count, s.width, s.height, DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags)? };
                 g.swapchain = Some((s.hwnd, s.width, s.height, sc.clone()));
             }
             return Ok(g.swapchain.as_ref().unwrap().3.clone());
@@ -838,7 +902,7 @@ fn ensure_swapchain(g: &mut Gfx, s: &Surface) -> windows::core::Result<IDXGISwap
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
+        BufferCount: buf_count,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
         Flags: sc_flags.0 as u32,
@@ -878,7 +942,10 @@ fn ensure_content(g: &mut Gfx, w: u32, h: u32) -> windows::core::Result<ID3D11Te
 
 /// One output: upload, present, acknowledge; every frame is acknowledged, even one that failed, so the
 /// compositor never waits forever.
-fn presenter(session: &'static Session, id: u32, rx: mpsc::Receiver<Job>) {
+fn presenter(session: &'static Session, id: u32, rx: mpsc::Receiver<Job>, queued: Arc<AtomicUsize>) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let mut gfx: Option<Gfx> = None;
     let mut sections: HashMap<String, Mapping> = HashMap::new();
     let mut reported: HashSet<String> = HashSet::new(); // problems already logged (log once)
@@ -891,7 +958,10 @@ fn presenter(session: &'static Session, id: u32, rx: mpsc::Receiver<Job>) {
                 sections.clear();
                 continue;
             }
-            Job::Frame(p) => p,
+            Job::Frame(p) => {
+                queued.fetch_sub(1, Ordering::AcqRel);
+                p
+            }
         };
         let t_recv = Instant::now();
         let mut r = Reader::new(&payload);
@@ -907,7 +977,8 @@ fn presenter(session: &'static Session, id: u32, rx: mpsc::Receiver<Job>) {
             continue;
         };
 
-        if let Err(e) = present_frame(session, &mut gfx, &mut sections, &mut reported, &f, r.rest(), id, &mut frames) {
+        let mut acked = false;
+        if let Err(e) = present_frame(session, &mut gfx, &mut sections, &mut reported, &f, r.rest(), id, &mut frames, &queued, &mut acked) {
             if reported.insert(format!("{:?}", e.code())) {
                 eprintln!("[omarchy] output {}: {}", id, e.message());
             }
@@ -918,7 +989,9 @@ fn presenter(session: &'static Session, id: u32, rx: mpsc::Receiver<Job>) {
                 send(wdp::refresh(id));
             }
         }
-        let _ = session.conn.send_msg(&wdp::frame_done(id, f.seq, 0));
+        if !acked {
+            let _ = session.conn.send_msg(&wdp::frame_done(id, f.seq, 0));
+        }
         if trace {
             eprintln!("[trace] output {} seq {} done in {:.2} ms", id, f.seq, t_recv.elapsed().as_secs_f64() * 1e3);
         }
@@ -945,6 +1018,8 @@ fn present_frame(
     inline: &[u8],
     id: u32,
     frames: &mut u64,
+    queued: &AtomicUsize,
+    acked: &mut bool,
 ) -> windows::core::Result<()> {
     // the window may have changed since the last frame (monitor layout change) or be gone
     let Some(surface) = surface_by_id(id) else { return Ok(()) };
@@ -1003,6 +1078,14 @@ fn present_frame(
             }
         }
 
+        // SHM/inline pixels are copied out after UpdateSubresource; when tearing and unqueued, ack now so
+        // the compositor can start rendering the next frame in parallel with GPU CopyResource + Present.
+        let shown = unsafe { !IsIconic(hwnd(surface.hwnd)).as_bool() };
+        if g.allow_tearing && shown && queued.load(Ordering::Acquire) == 0 {
+            let _ = session.conn.send_msg(&wdp::frame_done(id, f.seq, 0));
+            *acked = true;
+        }
+
         unsafe {
             let back: ID3D11Texture2D = swapchain.GetBuffer(0)?;
             if (surface.width, surface.height) == (f.width, f.height) {
@@ -1012,7 +1095,6 @@ fn present_frame(
                 g.context.CopySubresourceRegion(&back, 0, 0, 0, 0, &content, 0, Some(&b));
             }
             // A minimised window isn't shown: don't wait for its vblank (the compositor throttles it).
-            let shown = !IsIconic(hwnd(surface.hwnd)).as_bool();
             if shown && g.allow_tearing {
                 swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING).ok()?;
             } else {
@@ -1096,5 +1178,26 @@ fn dump_texture(device: &ID3D11Device, context: &ID3D11DeviceContext, tex: &ID3D
         context.Unmap(&staging, 0);
         let _ = std::fs::write(path, data);
         eprintln!("[omarchy] dumped frame to {}", path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn coalesce_input_drops_stale_pointer_moves_before_button() {
+        let mut q = VecDeque::from([
+            InputMsg::PointerAbs { time_ms: 2, output_id: 1, x: 20.0, y: 30.0 },
+            InputMsg::PointerAbs { time_ms: 3, output_id: 1, x: 40.0, y: 50.0 },
+            InputMsg::Raw(wdp::pointer_button(4, 0x110, true)),
+            InputMsg::PointerAbs { time_ms: 5, output_id: 1, x: 60.0, y: 70.0 },
+        ]);
+        let first = InputMsg::PointerAbs { time_ms: 1, output_id: 1, x: 10.0, y: 15.0 };
+        let (bytes, deferred) = coalesce_input(first, || q.pop_front());
+        assert_eq!(bytes, wdp::pointer_abs_frame(3, 1, 40.0, 50.0));
+        assert!(matches!(deferred, Some(InputMsg::Raw(_))));
+        assert_eq!(q.len(), 1);
     }
 }

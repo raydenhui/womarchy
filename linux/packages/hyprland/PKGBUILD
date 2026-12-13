@@ -6,7 +6,7 @@
 
 pkgname=(hyprland)
 pkgver=0.57.2
-pkgrel=12.6
+pkgrel=12.7
 pkgdesc='a highly customizable dynamic tiling Wayland compositor'
 arch=(x86_64 aarch64)
 url="https://github.com/hyprwm/${pkgname^}"

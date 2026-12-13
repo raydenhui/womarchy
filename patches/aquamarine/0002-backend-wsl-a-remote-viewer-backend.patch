@@ -41,7 +41,7 @@ new file mode 100644
 index 0000000..5e72b17
 --- /dev/null
 +++ b/include/aquamarine/backend/Wsl.hpp
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,206 @@
 +#pragma once
 +
 +#include "./Backend.hpp"
@@ -195,7 +195,9 @@ index 0000000..5e72b17
 +        static bool                           validMonitor(const SMonitorSpec& m);
 +
 +        // timers: frame pacing, ack fallbacks, the orphan timeout, a pending connection's deadline
-+        void                                  addTimer(std::chrono::steady_clock::time_point when, Hyprutils::Memory::CSharedPointer<std::function<void()>> what);
++        void                                  addTimer(std::chrono::steady_clock::time_point when, Hyprutils::Memory::CSharedPointer<std::function<void()>> what,
++                                                       uint32_t ownerOutput = 0);
++        void                                  cancelOutputTimers(uint32_t outputID);
 +        void                                  armTimerFD();
 +        void                                  dispatchTimers();
 +        // end the session if no viewer is authenticated within orphanTimeoutS of start or of losing one
@@ -227,6 +229,7 @@ index 0000000..5e72b17
 +        struct STimer {
 +            std::chrono::steady_clock::time_point                    when;
 +            Hyprutils::Memory::CSharedPointer<std::function<void()>> what;
++            uint32_t                                                 ownerOutput = 0;
 +        };
 +        std::vector<STimer>                                           timers;
 +
@@ -299,7 +302,7 @@ new file mode 100644
 index 0000000..67b2dce
 --- /dev/null
 +++ b/src/backend/Wsl.cpp
-@@ -0,0 +1,1146 @@
+@@ -0,0 +1,1162 @@
 +#include <aquamarine/backend/Wsl.hpp>
 +#include <aquamarine/allocator/Shm.hpp>
 +#include "wsl/wdp.h"
@@ -336,7 +339,7 @@ index 0000000..67b2dce
 +static constexpr auto IDLE_FRAME_INTERVAL = std::chrono::seconds(1);
 +// If a frame's ack hasn't arrived after this, read the socket once more: hv_sock has been seen to wake
 +// a reader late (WSL 3.0.1), and this costs one timer per frame instead of a constant poll.
-+static constexpr auto LATE_ACK_POLL = std::chrono::milliseconds(25);
++static constexpr auto LATE_ACK_POLL = std::chrono::milliseconds(4);
 +// A frame never acknowledged counts as presented after this, so one lost ack can't freeze an output.
 +static constexpr auto ACK_TIMEOUT = std::chrono::milliseconds(250);
 +// A new connection must authenticate within this.
@@ -448,9 +451,16 @@ index 0000000..67b2dce
 +    auto backend = wsl.lock();
 +    if (BUFFER && backend && backend->connected() && backend->sendFrame(self.lock(), BUFFER, damage)) {
 +        frameInFlight = true; // present + next frame once the viewer acks
++        backend->cancelOutputTimers(monitorID);
 +        const auto SEQ  = seq;
 +        const auto NOW  = Clock::now();
 +        auto       late = makeShared<std::function<void()>>([weak = self, SEQ]() {
++            if (!weak || !weak->frameInFlight || weak->seq != SEQ)
++                return;
++            if (auto b = weak->wsl.lock(); b && b->clientFD.isValid())
++                b->readClient();
++        });
++        auto late2 = makeShared<std::function<void()>>([weak = self, SEQ]() {
 +            if (!weak || !weak->frameInFlight || weak->seq != SEQ)
 +                return;
 +            if (auto b = weak->wsl.lock(); b && b->clientFD.isValid())
@@ -463,8 +473,9 @@ index 0000000..67b2dce
 +                b->aq->log(AQ_LOG_WARNING, std::format("wsl: {} frame {} was never acknowledged; continuing", weak->name, SEQ));
 +            weak->onFrameDone(SEQ);
 +        });
-+        backend->addTimer(NOW + std::max<std::chrono::nanoseconds>(LATE_ACK_POLL, refreshPeriod() * 3 / 2), late);
-+        backend->addTimer(NOW + ACK_TIMEOUT, lost);
++        backend->addTimer(NOW + std::max<std::chrono::nanoseconds>(LATE_ACK_POLL, refreshPeriod() * 3 / 2), late, monitorID);
++        backend->addTimer(NOW + std::max<std::chrono::nanoseconds>(LATE_ACK_POLL * 2, refreshPeriod() * 3), late2, monitorID);
++        backend->addTimer(NOW + ACK_TIMEOUT, lost, monitorID);
 +        return true;
 +    }
 +
@@ -533,8 +544,11 @@ index 0000000..67b2dce
 +        return;
 +
 +    frameInFlight = false;
-+    if (auto b = wsl.lock(); b && wslTrace())
-+        b->aq->log(AQ_LOG_DEBUG, std::format("wsl-trace {:.2f} {} ack seq {} needsFrame {}", nowMsF(), name, doneSeq, needsFrame));
++    if (auto b = wsl.lock()) {
++        b->cancelOutputTimers(monitorID);
++        if (wslTrace())
++            b->aq->log(AQ_LOG_DEBUG, std::format("wsl-trace {:.2f} {} ack seq {} needsFrame {}", nowMsF(), name, doneSeq, needsFrame));
++    }
 +
 +    timespec now{};
 +    clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1347,9 +1361,14 @@ index 0000000..67b2dce
 +    }
 +}
 +
-+void Aquamarine::CWslBackend::addTimer(Clock::time_point when, SP<std::function<void()>> what) {
-+    timers.push_back(STimer{.when = when, .what = what});
++void Aquamarine::CWslBackend::addTimer(Clock::time_point when, SP<std::function<void()>> what, uint32_t ownerOutput) {
++    timers.push_back(STimer{.when = when, .what = what, .ownerOutput = ownerOutput});
 +    armTimerFD();
++}
++
++void Aquamarine::CWslBackend::cancelOutputTimers(uint32_t outputID) {
++    if (std::erase_if(timers, [outputID](const auto& t) { return t.ownerOutput == outputID; }) > 0)
++        armTimerFD();
 +}
 +
 +void Aquamarine::CWslBackend::armTimerFD() {
