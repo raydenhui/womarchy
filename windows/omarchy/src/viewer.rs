@@ -746,7 +746,13 @@ pub fn run_session(conn: Conn, transport: u32, vm_id: String, opts: RenderOption
         });
     }
 
-    let mut presenters: HashMap<u32, (mpsc::Sender<Job>, Arc<AtomicUsize>, thread::JoinHandle<()>)> = HashMap::new();
+    struct PresenterHandle {
+        tx: mpsc::Sender<Job>,
+        queued: Arc<AtomicUsize>,
+        thread: thread::JoinHandle<()>,
+    }
+
+    let mut presenters: HashMap<u32, PresenterHandle> = HashMap::new();
     let result = loop {
         let mut payload = buffers_rx.try_recv().unwrap_or_default();
         let ty = match conn.recv_msg(&mut payload) {
@@ -757,22 +763,22 @@ pub fn run_session(conn: Conn, transport: u32, vm_id: String, opts: RenderOption
         match ty {
             wdp::FRAME => {
                 let Some(id) = wdp::frame_output(&payload) else { continue };
-                let (tx, queued, _) = presenters.entry(id).or_insert_with(|| {
+                let p = presenters.entry(id).or_insert_with(|| {
                     let (tx, rx) = mpsc::channel();
                     let queued = Arc::new(AtomicUsize::new(0));
                     let q = Arc::clone(&queued);
-                    (tx, queued, thread::spawn(move || presenter(session, id, rx, q)))
+                    PresenterHandle { tx, queued, thread: thread::spawn(move || presenter(session, id, rx, q)) }
                 });
-                queued.fetch_add(1, Ordering::Release);
-                if tx.send(Job::Frame(payload)).is_err() {
-                    queued.fetch_sub(1, Ordering::Release);
+                p.queued.fetch_add(1, Ordering::Release);
+                if p.tx.send(Job::Frame(payload)).is_err() {
+                    p.queued.fetch_sub(1, Ordering::Release);
                 }
             }
             wdp::OUTPUT => {
                 let (id, w, h) = (r.u32().unwrap_or(0), r.u32().unwrap_or(0), r.u32().unwrap_or(0));
                 eprintln!("[omarchy] output {} is {}x{}", id, w, h);
-                if let Some((tx, _, _)) = presenters.get(&id) {
-                    let _ = tx.send(Job::Reset);
+                if let Some(p) = presenters.get(&id) {
+                    let _ = p.tx.send(Job::Reset);
                 }
             }
             wdp::OUTPUT_REMOVED => {
@@ -806,7 +812,7 @@ pub fn run_session(conn: Conn, transport: u32, vm_id: String, opts: RenderOption
     stop_input();
     // Closing the channels ends the presenters. Wait for them only when one may still write a frame dump
     // (a debug option): a presenter stuck in the driver must never keep the viewer from exiting.
-    let handles: Vec<_> = presenters.into_values().map(|(_, _, h)| h).collect();
+    let handles: Vec<_> = presenters.into_values().map(|p| p.thread).collect();
     if session.opts.dump_frame.is_some() {
         handles.into_iter().for_each(|h| drop(h.join()));
     }
