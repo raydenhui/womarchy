@@ -86,6 +86,13 @@ pub fn to_evdev(scancode: u32, extended: bool, vk: u32) -> Option<u32> {
     })
 }
 
+// evdev modifier and navigation keycodes used for viewer shortcuts
+pub const KEY_LEFTCTRL: u32 = 29;
+pub const KEY_LEFTALT: u32 = 56;
+pub const KEY_RIGHTCTRL: u32 = 97;
+pub const KEY_RIGHTALT: u32 = 100;
+pub const KEY_END: u32 = 107;
+
 // evdev pointer buttons
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;

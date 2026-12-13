@@ -137,10 +137,11 @@ elif [[ -f $default_menu ]]; then
   hide='^(system\.(suspend|hibernate|reboot)|update\.firmware|update\.hardware\.(wifi|bluetooth|trackpad)|update\.password\.drive|update\.config\.plymouth|style\.unlock|setup\.direct-boot|setup\.network(\..*)?|trigger\.toggle\.(idle-lock|battery-percentage))$'
   rows=$(perl -0pe 's{^\s*//[^\n]*(\n|$)}{}mg; s/,(\s*[}\]])/$1/g' "$default_menu" | jq --arg hide "$hide" '
     (if has("items") then .items else . end) as $m
+    | ($m["system.logout"].action // "omarchy-system logout") as $logout
     | ($m | with_entries(select(.key | test($hide))) | map_values(. + {when: "false"}))
-      + { "system.logout": (($m["system.logout"] // {label: "Logout"}) + {action: "omarchy-system-logout",
+      + { "system.logout": (($m["system.logout"] // {label: "Logout"}) + {action: $logout,
             description: "Close all apps and return to the Windows prompt"}),
-          "system.shutdown": (($m["system.shutdown"] // {label: "Shutdown"}) + {action: "omarchy-system-logout",
+          "system.shutdown": (($m["system.shutdown"] // {label: "Shutdown"}) + {action: $logout,
             description: "Close all apps and return to Windows (the WSL distro keeps running)"}) }')
   mkdir -p "$(dirname "$menu_ext")"
   {

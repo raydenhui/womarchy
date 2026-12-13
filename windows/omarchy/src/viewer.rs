@@ -340,7 +340,7 @@ pub fn run_message_loop() {
             if msg.hwnd.is_invalid() {
                 match msg.message {
                     WM_APP_CURSOR => apply_pending_cursor(),
-                    WM_APP_MINIMIZE => show_all(SW_MINIMIZE),
+                    WM_APP_MINIMIZE => minimize_all(),
                     _ => {}
                 }
             }
@@ -360,6 +360,23 @@ fn show_all(cmd: SHOW_WINDOW_CMD) {
     for s in surfaces() {
         unsafe {
             let _ = ShowWindow(hwnd(s.hwnd), cmd);
+        }
+    }
+}
+
+/// Minimize every viewer window, starting with background monitors so none steal focus as the
+/// foreground monitor minimizes.
+fn minimize_all() {
+    let fg = unsafe { GetForegroundWindow().0 as isize };
+    let all = surfaces();
+    for s in all.iter().filter(|s| s.hwnd != fg) {
+        unsafe {
+            let _ = ShowWindow(hwnd(s.hwnd), SW_SHOWMINNOACTIVE);
+        }
+    }
+    for s in all.iter().filter(|s| s.hwnd == fg) {
+        unsafe {
+            let _ = ShowWindow(hwnd(s.hwnd), SW_MINIMIZE);
         }
     }
 }
@@ -392,6 +409,15 @@ pub fn stop_keyboard_hook() {
     }
 }
 
+/// True when Ctrl+Alt+End is pressed, even if Ctrl/Alt were swallowed by the hook (`pressed`) so
+/// Windows never updated `GetAsyncKeyState`.
+fn is_minimize_shortcut(pressed: &BTreeSet<u32>, async_ctrl: bool, async_alt: bool, vk: u32, evdev: Option<u32>) -> bool {
+    let ctrl = async_ctrl || pressed.contains(&keymap::KEY_LEFTCTRL) || pressed.contains(&keymap::KEY_RIGHTCTRL);
+    let alt = async_alt || pressed.contains(&keymap::KEY_LEFTALT) || pressed.contains(&keymap::KEY_RIGHTALT);
+    let end = vk == VK_END.0 as u32 || evdev == Some(keymap::KEY_END);
+    ctrl && alt && end
+}
+
 unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && LIVE.load(Ordering::SeqCst) && is_ours(GetForegroundWindow()) {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -401,18 +427,27 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
         // which would otherwise read as right Shift). Leave them to Windows.
         if kb.scanCode & 0x200 == 0 {
             let extended = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
+            let evdev = keymap::to_evdev(kb.scanCode & 0xFF, extended, kb.vkCode);
 
             // Escape hatch that never reaches Linux: Ctrl+Alt+End minimises the desktop.
-            let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
-            let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
-            if down && ctrl && alt && kb.vkCode == VK_END.0 as u32 {
+            let async_ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+            let async_alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+            let minimize = down && {
+                let pressed = PRESSED.lock().unwrap();
+                is_minimize_shortcut(&pressed, async_ctrl, async_alt, kb.vkCode, evdev)
+            };
+            if minimize {
                 release_all_keys();
-                let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::SeqCst), WM_APP_MINIMIZE, WPARAM(0), LPARAM(0));
+                if let Some(first) = surfaces().first() {
+                    let _ = PostMessageW(Some(hwnd(first.hwnd)), WM_APP_MINIMIZE, WPARAM(0), LPARAM(0));
+                } else {
+                    let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::SeqCst), WM_APP_MINIMIZE, WPARAM(0), LPARAM(0));
+                }
                 return LRESULT(1);
             }
 
             // (injected keys, e.g. a password manager typing, are forwarded too)
-            if let Some(key) = keymap::to_evdev(kb.scanCode & 0xFF, extended, kb.vkCode) {
+            if let Some(key) = evdev {
                 let changed = {
                     let mut pressed = PRESSED.lock().unwrap();
                     // Windows auto-repeat: Hyprland does its own repeat, only forward the first press
@@ -575,6 +610,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_PAINT if !SPLASH_DONE.lock().unwrap().contains(&(h.0 as isize)) => {
             paint_splash(h);
+            LRESULT(0)
+        }
+        WM_APP_MINIMIZE => {
+            minimize_all();
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1205,5 +1244,24 @@ mod tests {
         assert_eq!(bytes, wdp::pointer_abs_frame(3, 1, 40.0, 50.0));
         assert!(matches!(deferred, Some(InputMsg::Raw(_))));
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn minimize_shortcut_detects_swallowed_ctrl_alt_variants() {
+        let vk_end = VK_END.0 as u32;
+        // Swallowed Left Ctrl + Left Alt (Windows async state is false)
+        let p = BTreeSet::from([keymap::KEY_LEFTCTRL, keymap::KEY_LEFTALT]);
+        assert!(is_minimize_shortcut(&p, false, false, vk_end, Some(keymap::KEY_END)));
+        assert!(is_minimize_shortcut(&p, false, false, 0, Some(keymap::KEY_END)));
+        // Swallowed Right Ctrl + Right Alt
+        let pr = BTreeSet::from([keymap::KEY_RIGHTCTRL, keymap::KEY_RIGHTALT]);
+        assert!(is_minimize_shortcut(&pr, false, false, vk_end, Some(keymap::KEY_END)));
+        // Async state also works if keys were held before focus
+        assert!(is_minimize_shortcut(&BTreeSet::new(), true, true, vk_end, None));
+        // Missing Ctrl or Alt must not trigger
+        let only_ctrl = BTreeSet::from([keymap::KEY_LEFTCTRL]);
+        assert!(!is_minimize_shortcut(&only_ctrl, false, false, vk_end, Some(keymap::KEY_END)));
+        let only_alt = BTreeSet::from([keymap::KEY_LEFTALT]);
+        assert!(!is_minimize_shortcut(&only_alt, false, false, vk_end, Some(keymap::KEY_END)));
     }
 }

@@ -6,3 +6,7 @@
 # warm, so normally there is no prompt. Managed by womarchy-provision-user.
 sudo -n true 2>/dev/null || echo "womarchy: sudo is needed to reassert the WSL settings"
 sudo womarchy-apply-system --reassert
+# Refresh managed user overlay files (e.g. menu action renames across Omarchy versions)
+if command -v womarchy-provision-user >/dev/null 2>&1; then
+  womarchy-provision-user --force --overlay-only
+fi
