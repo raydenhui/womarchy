@@ -62,7 +62,7 @@ jobs:
               echo '```'; grep -E 'error|breaks dependency|unable to satisfy|conflict' <<<"$out" | head -20; echo '```'
             else
               missing=$(for f in /usr/bin/Hyprland /usr/lib/libaquamarine.so /usr/lib/libgallium-*.so /usr/lib/libvulkan_dzn.so; do
-                          ldd "$f" | grep 'not found' | sed "s|^|$f: |"; done)
+                          { ldd "$f" | grep 'not found' || true; } | sed "s|^|$f: |"; done)
               [[ -z $missing ]] || { echo "- **libraries our packages need are gone from this snapshot:**"; echo '```'; echo "$missing"; echo '```'; }
             fi
           } > "$report"
